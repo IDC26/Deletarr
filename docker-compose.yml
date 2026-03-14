@@ -1,0 +1,44 @@
+services:
+  delete-torrents-movies:
+    build:
+      context: .
+    restart: unless-stopped
+    environment:
+      MANAGER_LIBRARY_FOLDER: /media/libraries/movies
+      MANAGER_DOWNLOAD_FOLDER: /media/torrents/movies
+      MANAGER_MAPPINGS_FOLDER: /mappings/movies
+      MANAGER_TORRENT_HOST: ${MANAGER_TORRENT_HOST:-qbittorrent}
+      MANAGER_TORRENT_PORT: ${MANAGER_TORRENT_PORT:-8080}
+      MANAGER_TORRENT_USER: ${MANAGER_TORRENT_USER}
+      MANAGER_TORRENT_PASS: ${MANAGER_TORRENT_PASS}
+      MANAGER_TORRENT_CACHE_TTL: ${MANAGER_TORRENT_CACHE_TTL:-30}
+      MANAGER_HARDLINK_RETRIES: ${MANAGER_HARDLINK_RETRIES:-3}
+      MANAGER_HARDLINK_RETRY_DELAY: ${MANAGER_HARDLINK_RETRY_DELAY:-0.2}
+      MANAGER_VIDEO_EXTENSIONS: ${MANAGER_VIDEO_EXTENSIONS:-.mkv,.mp4,.avi,.mov,.m4v,.wmv}
+      MANAGER_LOG_LEVEL: ${MANAGER_LOG_LEVEL:-INFO}
+    volumes:
+      - ./example-data/library-movies:/media/libraries/movies:ro
+      - ./example-data/downloads-movies:/media/torrents/movies:ro
+      - ./mappings/movies:/mappings/movies
+
+  delete-torrents-tv:
+    build:
+      context: .
+    restart: unless-stopped
+    environment:
+      MANAGER_LIBRARY_FOLDER: /media/libraries/tv
+      MANAGER_DOWNLOAD_FOLDER: /media/torrents/tv
+      MANAGER_MAPPINGS_FOLDER: /mappings/tv
+      MANAGER_TORRENT_HOST: ${MANAGER_TORRENT_HOST:-qbittorrent}
+      MANAGER_TORRENT_PORT: ${MANAGER_TORRENT_PORT:-8080}
+      MANAGER_TORRENT_USER: ${MANAGER_TORRENT_USER}
+      MANAGER_TORRENT_PASS: ${MANAGER_TORRENT_PASS}
+      MANAGER_TORRENT_CACHE_TTL: ${MANAGER_TORRENT_CACHE_TTL:-30}
+      MANAGER_HARDLINK_RETRIES: ${MANAGER_HARDLINK_RETRIES:-3}
+      MANAGER_HARDLINK_RETRY_DELAY: ${MANAGER_HARDLINK_RETRY_DELAY:-0.2}
+      MANAGER_VIDEO_EXTENSIONS: ${MANAGER_VIDEO_EXTENSIONS:-.mkv,.mp4,.avi,.mov,.m4v,.wmv}
+      MANAGER_LOG_LEVEL: ${MANAGER_LOG_LEVEL:-INFO}
+    volumes:
+      - ./example-data/library-tv:/media/libraries/tv:ro
+      - ./example-data/downloads-tv:/media/torrents/tv:ro
+      - ./mappings/tv:/mappings/tv

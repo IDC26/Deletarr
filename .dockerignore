@@ -1,0 +1,14 @@
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.pyc
+*.pyo
+*.pyd
+*.swp
+*.tmp
+.env
+.git/
+.github/
+tests/
