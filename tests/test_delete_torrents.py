@@ -66,6 +66,45 @@ class FakeClient:
         self.deleted_hashes.append(torrent_hash)
 
 
+class FakeHTTPError(Exception):
+    def __init__(self, status_code: int):
+        super().__init__(f"HTTP {status_code}")
+        self.response = type("Response", (), {"status_code": status_code})()
+
+
+class ExpiringClient:
+    calls = 0
+    logins = 0
+
+    def __init__(self, url: str):
+        self.url = url
+
+    def login(self, username: str, password: str) -> None:
+        ExpiringClient.logins += 1
+
+    def torrents(self) -> list[dict[str, str]]:
+        ExpiringClient.calls += 1
+        if ExpiringClient.calls == 1:
+            raise FakeHTTPError(403)
+        return [
+            {
+                "hash": "hash-season",
+                "name": "Season.Pack.Release",
+                "save_path": "/downloads",
+            }
+        ]
+
+    def get_torrent_files(self, torrent_hash: str) -> list[dict[str, str]]:
+        return [
+            {
+                "name": "Season.Pack.Release.E02.1080p.WEB-DL.x264-TEST.mkv"
+            }
+        ]
+
+    def delete_permanently(self, torrent_hash: str) -> None:
+        return None
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> delete_torrents.Settings:
     library = tmp_path / "library"
@@ -210,3 +249,20 @@ def test_qb_manager_matches_nested_file_via_torrent_listing(
     resolved = manager.get_torrent_hash_for_download_path(Path("/downloads/featurettes/movie.mkv"))
 
     assert resolved == "hash-nested"
+
+
+def test_qb_manager_reauthenticates_after_403(
+    settings: delete_torrents.Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ExpiringClient.calls = 0
+    ExpiringClient.logins = 0
+    monkeypatch.setattr(delete_torrents, "QBittorrentClient", ExpiringClient)
+    manager = delete_torrents.QBittorrentManager(settings)
+
+    resolved = manager.get_torrent_hash_for_download_path(
+        Path("/downloads/Season.Pack.Release.E02.1080p.WEB-DL.x264-TEST.mkv")
+    )
+
+    assert resolved == "hash-season"
+    assert ExpiringClient.logins == 2

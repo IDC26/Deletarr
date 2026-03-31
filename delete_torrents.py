@@ -7,9 +7,10 @@ import hashlib
 import logging
 import os
 import time
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Protocol, TypeVar
 
 try:
     import inotify.adapters
@@ -26,6 +27,7 @@ except ImportError:  # pragma: no cover - exercised in environments without runt
 logger = logging.getLogger("delete_torrents")
 
 DEFAULT_VIDEO_EXTENSIONS = (".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv")
+T = TypeVar("T")
 
 
 class ConfigError(RuntimeError):
@@ -34,6 +36,20 @@ class ConfigError(RuntimeError):
 
 class DependencyError(RuntimeError):
     pass
+
+
+class TorrentManagerProtocol(Protocol):
+    def get_torrent_hash_for_download_path(self, download_file: Path) -> str | None: ...
+
+    def get_torrent_hash_by_name(self, torrent_name: str) -> str | None: ...
+
+    def delete_permanently(self, torrent_hash: str) -> bool: ...
+
+
+class QBClientProtocol(Protocol):
+    def torrents(self) -> Sequence[Mapping[str, object]]: ...
+
+    def delete_permanently(self, torrent_hash: str) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -217,12 +233,12 @@ class DownloadIndex:
 class QBittorrentManager:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._client = None
+        self._client: QBClientProtocol | None = None
         self._torrent_records: list[TorrentRecord] = []
         self._torrent_name_to_hash: dict[str, str] = {}
         self._last_refresh = 0.0
 
-    def _connect(self) -> object:
+    def _connect(self) -> QBClientProtocol:
         if QBittorrentClient is None:
             raise DependencyError("python-qbittorrent is not installed")
 
@@ -230,7 +246,35 @@ class QBittorrentManager:
             client = QBittorrentClient(self.settings.qbittorrent_url())
             client.login(self.settings.qbittorrent_username, self.settings.qbittorrent_password)
             self._client = client
+        if self._client is None:
+            raise DependencyError("Failed to initialize qBittorrent client")
         return self._client
+
+    def _reset_client(self) -> None:
+        self._client = None
+
+    @staticmethod
+    def _is_auth_error(exc: Exception) -> bool:
+        response = getattr(exc, "response", None)
+        return getattr(response, "status_code", None) in {401, 403}
+
+    def _call_with_reauth(
+        self,
+        operation: Callable[[QBClientProtocol], T],
+        description: str,
+    ) -> T:
+        try:
+            return operation(self._connect())
+        except Exception as exc:
+            if not self._is_auth_error(exc):
+                raise
+
+            logger.warning(
+                "qBittorrent session expired during %s; reconnecting and retrying once",
+                description,
+            )
+            self._reset_client()
+            return operation(self._connect())
 
     def verify_connection(self) -> None:
         self.refresh_torrent_cache(force=True)
@@ -240,8 +284,10 @@ class QBittorrentManager:
         if not force and (now - self._last_refresh) < self.settings.torrent_cache_ttl_seconds:
             return
 
-        client = self._connect()
-        torrents = client.torrents()
+        torrents = self._call_with_reauth(
+            lambda client: client.torrents(),
+            "torrent cache refresh",
+        )
 
         records: list[TorrentRecord] = []
         name_to_hash: dict[str, str] = {}
@@ -331,46 +377,59 @@ class QBittorrentManager:
             return path == root
 
     def _match_via_torrent_files(self, download_file: Path) -> str | None:
-        client = self._connect()
         for record in self._torrent_records:
             if record.save_path is None:
                 continue
-            for relative_path in self._iter_torrent_file_paths(client, record.torrent_hash):
+            for relative_path in self._iter_torrent_file_paths(record.torrent_hash):
                 candidate = record.save_path / relative_path
                 if candidate == download_file:
                     return record.torrent_hash
         return None
 
-    def _iter_torrent_file_paths(self, client: object, torrent_hash: str) -> Iterator[Path]:
-        for method_name in ("get_torrent_files", "torrent_files", "files"):
-            method = getattr(client, method_name, None)
-            if not callable(method):
-                continue
-
-            for kwargs in ({"torrent_hash": torrent_hash}, {"hash": torrent_hash}, {}):
-                try:
-                    result = method(**kwargs) if kwargs else method(torrent_hash)
-                    break
-                except TypeError:
+    def _fetch_torrent_files(self, torrent_hash: str) -> Sequence[Mapping[str, object]]:
+        def fetch_from_client(client: QBClientProtocol) -> Sequence[Mapping[str, object]]:
+            for method_name in ("get_torrent_files", "torrent_files", "files"):
+                method = getattr(client, method_name, None)
+                if not callable(method):
                     continue
-                except Exception:
-                    logger.exception("Failed to fetch torrent files for hash: %s", torrent_hash)
-                    return
-            else:
+
+                for kwargs in ({"torrent_hash": torrent_hash}, {"hash": torrent_hash}, {}):
+                    try:
+                        result = method(**kwargs) if kwargs else method(torrent_hash)
+                        if isinstance(result, Sequence):
+                            return result
+                        return ()
+                    except TypeError:
+                        continue
                 continue
 
-            if isinstance(result, Sequence):
-                for file_info in result:
-                    if isinstance(file_info, Mapping):
-                        path_value = file_info.get("name") or file_info.get("path")
-                        if isinstance(path_value, str) and path_value:
-                            yield Path(path_value)
+            return ()
+
+        result = self._call_with_reauth(
+            fetch_from_client,
+            f"torrent file lookup for {torrent_hash}",
+        )
+        return result if isinstance(result, Sequence) else ()
+
+    def _iter_torrent_file_paths(self, torrent_hash: str) -> Iterator[Path]:
+        try:
+            result = self._fetch_torrent_files(torrent_hash)
+        except Exception:
+            logger.exception("Failed to fetch torrent files for hash: %s", torrent_hash)
             return
+
+        for file_info in result:
+            if isinstance(file_info, Mapping):
+                path_value = file_info.get("name") or file_info.get("path")
+                if isinstance(path_value, str) and path_value:
+                    yield Path(path_value)
 
     def delete_permanently(self, torrent_hash: str) -> bool:
         try:
-            client = self._connect()
-            client.delete_permanently(torrent_hash)
+            self._call_with_reauth(
+                lambda client: client.delete_permanently(torrent_hash),
+                f"torrent deletion for {torrent_hash}",
+            )
             logger.info("Deleted torrent permanently: %s", torrent_hash)
             self.refresh_torrent_cache(force=True)
             return True
@@ -457,7 +516,7 @@ def iter_video_files(root: Path, video_extensions: Collection[str]) -> Iterator[
 
 def reconcile_existing_mappings(
     settings: Settings,
-    qb_manager: QBittorrentManager,
+    qb_manager: TorrentManagerProtocol,
     download_index: DownloadIndex,
 ) -> None:
     created_mappings = 0
@@ -529,7 +588,7 @@ def reconcile_existing_mappings(
 
 def handle_create_event(
     settings: Settings,
-    qb_manager: QBittorrentManager,
+    qb_manager: TorrentManagerProtocol,
     download_index: DownloadIndex,
     event_file: Path,
 ) -> None:
@@ -573,7 +632,7 @@ def handle_create_event(
 
 def handle_delete_event(
     settings: Settings,
-    qb_manager: QBittorrentManager,
+    qb_manager: TorrentManagerProtocol,
     event_file: Path,
 ) -> None:
     if not is_video_file(event_file, settings.video_extensions):
@@ -592,7 +651,7 @@ def handle_delete_event(
         logger.warning("Torrent deletion failed for %s; keeping mapping", event_file)
 
 
-def build_inotify_watcher(settings: Settings) -> object:
+def build_inotify_watcher(settings: Settings) -> Any:
     if inotify is None:
         raise DependencyError(
             "inotify is not installed; this worker only runs on Linux with inotify support"
